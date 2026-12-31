@@ -1,0 +1,30 @@
+[project]
+name = "laptop-mcp"
+version = "0.1.0"
+description = "Lightweight Windows LAN MCP server (Streamable HTTP + stdio) for remote diagnostics, file management, and system optimization."
+readme = "README.md"
+license = { text = "MIT" }
+authors = [
+    { name = "thatssa1nt" }
+]
+requires-python = ">=3.11"
+dependencies = [
+    "mcp[cli]>=2.4.1",
+    "psutil>=7.2.2",
+]
+
+[project.scripts]
+laptop-mcp = "laptop_mcp.server:main"
+
+[build-system]
+requires = ["uv_build>=0.14.0,<0.15.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "httpx>=0.29.0",
+    "pytest>=9.2.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
