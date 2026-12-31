@@ -16,7 +16,7 @@ $EnvFile = Join-Path $ProjectDir ".env"
 $ServerExe = Join-Path $ProjectDir ".venv\Scripts\laptop-mcp.exe"
 
 if (-not (Test-Path $ServerExe)) {
-    Write-Error "Virtual environment not found at $ServerExe. Run scripts\install.ps1 first."
+    Write-Host "[laptop-mcp] Virtual environment not found at $ServerExe. Run scripts\install.ps1 first." -ForegroundColor Red
     exit 1
 }
 
@@ -67,4 +67,6 @@ if ($BindHost) {
 }
 
 Set-Location $ProjectDir
+# Keep ErrorActionPreference=Continue because uvicorn & laptop-mcp write startup banner/logs to stderr
+$ErrorActionPreference = "Continue"
 & $ServerExe @cliArgs

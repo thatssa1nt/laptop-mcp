@@ -9,7 +9,7 @@
 Открой **PowerShell** на ноутбуке (можно обычный — скрипт сам запросит права Администратора для правила Firewall и системной чистки) и выполни одну команду:
 
 ```powershell
-irm https://raw.githubusercontent.com/thatssa1nt/laptop-mcp/main/scripts/install.ps1 | iex
+[Net.ServicePointManager]::SecurityProtocol = 'Tls12'; irm https://raw.githubusercontent.com/thatssa1nt/laptop-mcp/main/scripts/install.ps1 | iex
 ```
 
 Не нужны ни Git, ни заранее установленный Python — установщик сам скачает проект в `%LOCALAPPDATA%\laptop-mcp`, поставит `uv` и портативный Python, сгенерирует локальный секретный токен в `.env`, откроет порт `8765` в Windows Firewall **только для локальной подсети (`LocalSubnet`)** и запустит сервер.
