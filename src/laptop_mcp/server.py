@@ -314,16 +314,9 @@ def build_http_app(cfg: ServerConfig, mcp: MCPServer | None = None) -> ASGIApp:
 
     server = mcp or create_mcp_server()
 
-    if cfg.allow_any_host:
-        transport_security = TransportSecuritySettings(enable_dns_rebinding_protection=False)
-    else:
-        allowed_hosts = build_allowed_hosts(cfg.extra_allowed_hosts)
-        transport_security = TransportSecuritySettings(
-            enable_dns_rebinding_protection=True,
-            allowed_hosts=allowed_hosts,
-            validate_host=True,
-            validate_origin=False,
-        )
+    # Host-header DNS rebinding protection is enforced dynamically in TokenAuthMiddleware
+    # so Wi-Fi acquiring a DHCP IP *after* Windows logon autostart never causes 421 errors.
+    transport_security = TransportSecuritySettings(enable_dns_rebinding_protection=False)
 
     starlette_app = server.streamable_http_app(
         streamable_http_path="/mcp",
@@ -345,6 +338,8 @@ def build_http_app(cfg: ServerConfig, mcp: MCPServer | None = None) -> ASGIApp:
         app=starlette_app,
         token="" if cfg.no_auth else cfg.token,
         mcp_path="/mcp",
+        validate_host=not cfg.allow_any_host,
+        extra_allowed_hosts=cfg.extra_allowed_hosts,
     )
 
 

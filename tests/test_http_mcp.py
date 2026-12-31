@@ -99,6 +99,13 @@ def test_health_and_auth_guards(running_server: tuple[str, int]) -> None:
     )
     assert r_bad_host.status_code == 421
 
+    # Dynamic private LAN IP Host header is accepted (resilient to Wi-Fi DHCP after logon)
+    r_lan_host = httpx.get(
+        f"{base_url}/s/{TEST_TOKEN}/viewer",
+        headers={"Host": "192.168.99.99:8765"},
+    )
+    assert r_lan_host.status_code == 200
+
 
 def test_streamable_http_secret_path_client_full_flow(
     running_server: tuple[str, int], tmp_path: Path
