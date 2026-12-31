@@ -418,14 +418,37 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _ensure_stdio_for_windowless(log_dir: Path | None = None) -> None:
+    """When launched under pythonw.exe on Windows, sys.stdout/sys.stderr are None.
+
+    Redirect them to a local server.log (or os.devnull) so logging and uvicorn
+    never fail with AttributeError: 'NoneType' object has no attribute 'isatty'.
+    """
+    import os
+
+    if sys.stdout is not None and sys.stderr is not None:
+        return
+    try:
+        target = (log_dir or Path.cwd()) / "server.log"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        stream = open(target, "a", encoding="utf-8", buffering=1)
+    except OSError:
+        stream = open(os.devnull, "w", encoding="utf-8")
+    if sys.stdout is None:
+        sys.stdout = stream
+    if sys.stderr is None:
+        sys.stderr = stream
+
+
 def main(argv: list[str] | None = None) -> None:
     """CLI entry point."""
+    args = parse_args(argv)
+    _ensure_stdio_for_windowless(args.env_file.parent if args.env_file else None)
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         stream=sys.stderr,
     )
-    args = parse_args(argv)
     cfg = load_config(
         host=args.host,
         port=args.port,
@@ -444,7 +467,7 @@ def main(argv: list[str] | None = None) -> None:
     _print_banner(cfg)
     app = build_http_app(cfg, mcp=mcp)
     try:
-        uvicorn.run(app, host=cfg.host, port=cfg.port, log_level="info")
+        uvicorn.run(app, host=cfg.host, port=cfg.port, log_level="info", use_colors=False)
     finally:
         stream_manager.stop()
 
