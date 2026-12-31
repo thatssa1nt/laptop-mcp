@@ -1,4 +1,4 @@
-"""ASGI token authentication middleware for Streamable HTTP MCP endpoints."""
+"""ASGI token authentication middleware for Streamable HTTP MCP and live viewer endpoints."""
 
 from __future__ import annotations
 
@@ -8,13 +8,23 @@ import json
 from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+_ALLOWED_SUBPATHS: frozenset[str] = frozenset(
+    {
+        "/mcp",
+        "/viewer",
+        "/stream.mjpeg",
+        "/frame.jpg",
+        "/stream_status.json",
+    }
+)
+
 
 class TokenAuthMiddleware:
     """Enforce bearer or secret-path token auth while keeping `/health` accessible.
 
     Accepted forms when `token` is non-empty:
-      1. Secret path prefix: `/s/<TOKEN>/mcp` (rewritten to `/mcp` for FastMCP/MCPServer)
-      2. Header auth on `/mcp`: `Authorization: Bearer <TOKEN>`
+      1. Secret path prefix: `/s/<TOKEN>/mcp` (and `/viewer`, `/stream.mjpeg`, `/frame.jpg`, `/stream_status.json`)
+      2. Header auth: `Authorization: Bearer <TOKEN>`
       3. `GET /health` returns minimal `{"status": "ok"}` without exposing host metadata.
     """
 
@@ -22,6 +32,7 @@ class TokenAuthMiddleware:
         self.app = app
         self.token = token
         self.mcp_path = mcp_path.rstrip("/") or "/mcp"
+        self.allowed_paths = _ALLOWED_SUBPATHS | {self.mcp_path}
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -39,16 +50,16 @@ class TokenAuthMiddleware:
             await self.app(scope, receive, send)
             return
 
-        # 1. Secret path prefix: /s/<token>/mcp (works in clients without custom headers)
+        # 1. Secret path prefix: /s/<token>/<subpath>
         if path.startswith("/s/"):
             rest = path[3:]
             candidate, sep, remainder = rest.partition("/")
             if sep and hmac.compare_digest(candidate, self.token):
                 rewritten = "/" + remainder.rstrip("/")
-                if rewritten == self.mcp_path:
+                if rewritten in self.allowed_paths:
                     new_scope = dict(scope)
-                    new_scope["path"] = self.mcp_path
-                    new_scope["raw_path"] = self.mcp_path.encode("utf-8")
+                    new_scope["path"] = rewritten
+                    new_scope["raw_path"] = rewritten.encode("utf-8")
                     await self.app(new_scope, receive, send)
                     return
 

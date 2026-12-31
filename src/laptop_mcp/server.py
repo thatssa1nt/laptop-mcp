@@ -1,8 +1,9 @@
-"""MCP server assembly, tool registration, HTTP/stdio runner, and CLI."""
+"""MCP server assembly, tool registration, live screen viewer routes, and CLI."""
 
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import logging
 import sys
@@ -12,6 +13,9 @@ from typing import Any, Literal
 import uvicorn
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
+from starlette.requests import Request
+from starlette.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
+from starlette.routing import Route
 from starlette.types import ASGIApp
 
 from laptop_mcp import fs_tools, sys_tools
@@ -22,17 +26,37 @@ from laptop_mcp.config import (
     detect_lan_ipv4_addresses,
     load_config,
 )
+from laptop_mcp.screen_tools import VIEWER_HTML, stream_manager
 
 SERVER_INSTRUCTIONS = (
-    "Remote Windows laptop administration and optimization MCP server. "
+    "Remote Windows laptop administration, optimization, and on-demand screen viewing MCP server. "
     "Before performing aggressive system cleanup or registry/service modifications, "
     "inspect sys_overview, top_processes, startup_and_tasks, and create a restore point "
-    "with create_restore_point."
+    "with create_restore_point. Screen streaming stays OFF by default (0% CPU) until started "
+    "with screen_stream_start and should be stopped with screen_stream_stop when done."
 )
+
+_ACTIVE_CFG: ServerConfig | None = None
+
+
+def _stream_urls() -> dict[str, str]:
+    """Compute authenticated viewer/MJPEG/snapshot URLs based on active config."""
+    cfg = _ACTIVE_CFG
+    if cfg is None:
+        return {}
+    lan_ips = detect_lan_ipv4_addresses()
+    ip = lan_ips[0] if lan_ips else "127.0.0.1"
+    prefix = f"/s/{cfg.token}" if (cfg.token and not cfg.no_auth) else ""
+    base = f"http://{ip}:{cfg.port}{prefix}"
+    return {
+        "viewer_url": f"{base}/viewer",
+        "mjpeg_url": f"{base}/stream.mjpeg",
+        "frame_url": f"{base}/frame.jpg",
+    }
 
 
 def create_mcp_server() -> MCPServer:
-    """Create and register all filesystem, diagnostics, and system tools on an MCPServer."""
+    """Create and register all filesystem, diagnostics, system, and screen tools."""
     mcp = MCPServer(
         name="laptop-mcp",
         instructions=SERVER_INSTRUCTIONS,
@@ -197,11 +221,97 @@ def create_mcp_server() -> MCPServer:
             working_dir=working_dir,
         )
 
+    # --- On-demand high-FPS screen capture & live streaming tools (OFF by default) ---
+
+    @mcp.tool()
+    async def screen_snapshot(
+        monitor: int = 0,
+        max_width: int = 1280,
+        quality: int = 75,
+        save_path: str | None = None,
+        include_base64: bool = True,
+    ) -> dict[str, Any]:
+        """Take a single on-demand screenshot (DXcam DXGI with mss fallback) without starting a stream."""
+        return await asyncio.to_thread(
+            stream_manager.snapshot,
+            monitor=monitor,
+            max_width=max_width,
+            quality=quality,
+            save_path=save_path,
+            include_base64=include_base64,
+        )
+
+    @mcp.tool()
+    async def screen_stream_start(
+        fps: int = 60,
+        quality: int = 70,
+        max_width: int = 1280,
+        monitor: int = 0,
+        backend: Literal["auto", "dxcam", "mss"] = "auto",
+    ) -> dict[str, Any]:
+        """Start on-demand high-FPS screen capture (up to 120 FPS via DXcam DXGI) and enable /viewer & /stream.mjpeg."""
+        info = await asyncio.to_thread(
+            stream_manager.start,
+            fps=fps,
+            quality=quality,
+            max_width=max_width,
+            monitor=monitor,
+            backend=backend,
+        )
+        info.update(_stream_urls())
+        return info
+
+    @mcp.tool()
+    async def screen_stream_stop() -> dict[str, Any]:
+        """Stop screen capture stream and release DXGI resources to return CPU/RAM overhead to zero."""
+        return await asyncio.to_thread(stream_manager.stop)
+
+    @mcp.tool()
+    def screen_stream_status() -> dict[str, Any]:
+        """Check whether the live screen stream is running, active backend (dxcam/mss), FPS, and viewer URLs."""
+        info = stream_manager.status()
+        info.update(_stream_urls())
+        return info
+
     return mcp
 
 
+async def _viewer_endpoint(_request: Request) -> HTMLResponse:
+    return HTMLResponse(VIEWER_HTML)
+
+
+async def _stream_status_endpoint(_request: Request) -> JSONResponse:
+    return JSONResponse(stream_manager.status())
+
+
+async def _frame_endpoint(_request: Request) -> Response:
+    jpeg = await asyncio.to_thread(stream_manager.get_latest_jpeg, wait_timeout=0.5)
+    if not jpeg:
+        return JSONResponse(
+            {"error": "Screen stream is stopped. Call screen_stream_start first."},
+            status_code=409,
+        )
+    return Response(content=jpeg, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+async def _mjpeg_endpoint(_request: Request) -> Response:
+    if not stream_manager.status()["running"]:
+        return JSONResponse(
+            {"error": "Screen stream is stopped. Call screen_stream_start first."},
+            status_code=409,
+        )
+    return StreamingResponse(
+        stream_manager.mjpeg_generator(),
+        media_type="multipart/x-mixed-replace; boundary=frame",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 def build_http_app(cfg: ServerConfig, mcp: MCPServer | None = None) -> ASGIApp:
-    """Build the authenticated Streamable HTTP ASGI app for uvicorn."""
+    """Build the authenticated Streamable HTTP + live screen viewer ASGI app."""
+    global _ACTIVE_CFG
+    _ACTIVE_CFG = cfg
+
     server = mcp or create_mcp_server()
 
     if cfg.allow_any_host:
@@ -222,6 +332,15 @@ def build_http_app(cfg: ServerConfig, mcp: MCPServer | None = None) -> ASGIApp:
         host=cfg.host,
     )
 
+    starlette_app.router.routes.extend(
+        [
+            Route("/viewer", _viewer_endpoint, methods=["GET"]),
+            Route("/stream_status.json", _stream_status_endpoint, methods=["GET"]),
+            Route("/frame.jpg", _frame_endpoint, methods=["GET"]),
+            Route("/stream.mjpeg", _mjpeg_endpoint, methods=["GET"]),
+        ]
+    )
+
     return TokenAuthMiddleware(
         app=starlette_app,
         token="" if cfg.no_auth else cfg.token,
@@ -235,9 +354,10 @@ def _print_banner(cfg: ServerConfig) -> None:
     primary_ip = lan_ips[0] if lan_ips else "127.0.0.1"
     admin_flag = sys_tools.is_admin()
 
-    path_suffix = f"/s/{cfg.token}/mcp" if (cfg.token and not cfg.no_auth) else "/mcp"
-    primary_url = f"http://{primary_ip}:{cfg.port}{path_suffix}"
-    local_url = f"http://127.0.0.1:{cfg.port}{path_suffix}"
+    prefix = f"/s/{cfg.token}" if (cfg.token and not cfg.no_auth) else ""
+    primary_url = f"http://{primary_ip}:{cfg.port}{prefix}/mcp"
+    viewer_url = f"http://{primary_ip}:{cfg.port}{prefix}/viewer"
+    local_url = f"http://127.0.0.1:{cfg.port}{prefix}/mcp"
 
     snippet = json.dumps(
         {"mcpServers": {"laptop": {"url": primary_url}}},
@@ -247,12 +367,13 @@ def _print_banner(cfg: ServerConfig) -> None:
     lines = [
         "",
         "=" * 68,
-        "  laptop-mcp (Streamable HTTP) is starting",
+        "  laptop-mcp (Streamable HTTP + On-Demand 120 FPS Screen) is starting",
         "=" * 68,
         f"  Bind address : {cfg.host}:{cfg.port}",
         f"  Admin rights : {'YES (full cleanup ready)' if admin_flag else 'NO (restart as Admin for services/DISM/restore point)'}",
         f"  Local URL    : {local_url}",
         f"  LAN URL      : {primary_url}",
+        f"  Screen View  : {viewer_url}  (OFF until screen_stream_start)",
     ]
     if len(lan_ips) > 1:
         lines.append(f"  Other IPs    : {', '.join(lan_ips[1:])}")
@@ -272,7 +393,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse CLI arguments."""
     parser = argparse.ArgumentParser(
         prog="laptop-mcp",
-        description="Lightweight Windows LAN MCP server for diagnostics and system optimization.",
+        description="Lightweight Windows LAN MCP server for diagnostics, optimization, and on-demand screen viewing.",
     )
     parser.add_argument(
         "--transport",
@@ -322,7 +443,10 @@ def main(argv: list[str] | None = None) -> None:
 
     _print_banner(cfg)
     app = build_http_app(cfg, mcp=mcp)
-    uvicorn.run(app, host=cfg.host, port=cfg.port, log_level="info")
+    try:
+        uvicorn.run(app, host=cfg.host, port=cfg.port, log_level="info")
+    finally:
+        stream_manager.stop()
 
 
 if __name__ == "__main__":
