@@ -337,6 +337,38 @@ textarea:focus-visible {
 }
 .chip:hover { background: var(--surface-2); border-color: color-mix(in oklch, var(--accent) 45%, transparent); }
 
+/* Segmented monitor selector */
+.seg-group {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  gap: 2px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+.seg-btn {
+  padding: 4px 10px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+.seg-btn:hover { color: var(--text); background: var(--surface-2); }
+.seg-btn[aria-pressed="true"] {
+  background: color-mix(in oklch, var(--accent) 18%, var(--surface-2));
+  border-color: color-mix(in oklch, var(--accent) 48%, transparent);
+  color: var(--text);
+  font-weight: 600;
+}
+.seg-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
 .inline-field {
   display: inline-flex;
   align-items: center;

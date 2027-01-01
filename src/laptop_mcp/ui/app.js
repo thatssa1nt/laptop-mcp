@@ -12,6 +12,9 @@
   };
 
   let streamRunning = false;
+  let selectedMonitor = 0;
+  let activeStreamMonitor = 0;
+  let availableMonitors = [];
   let inputWs = null;
   let currentDir = "C:\\";
   let lastProcesses = [];
@@ -131,7 +134,8 @@
         setMeter("#m-disk-bar", "#m-disk-val", diskC.used_percent, `${diskC.free_gb} ГБ своб.`);
       }
 
-      // Sync stream status badge
+      // Sync monitors and stream status badge
+      if (Array.isArray(ov.monitors)) renderMonitorSwitcher(ov.monitors);
       if (ov.stream) syncStreamUi(ov.stream);
 
       // Hardware sidebar
@@ -160,23 +164,82 @@
     return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   }
 
+  function renderMonitorSwitcher(monitors) {
+    if (!monitors || !monitors.length) return;
+    availableMonitors = monitors;
+    const container = $("#monitor-switcher");
+    if (!container) return;
+
+    if (!monitors.some((m) => m.index === selectedMonitor)) {
+      selectedMonitor = monitors[0].index;
+    }
+
+    container.innerHTML = "";
+    for (const m of monitors) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "seg-btn";
+      btn.dataset.monitor = String(m.index);
+      btn.setAttribute("aria-pressed", String(m.index === selectedMonitor));
+      btn.textContent = m.label;
+      btn.title = `${m.label} (${m.left}, ${m.top})`;
+      btn.addEventListener("click", () => selectMonitor(m.index));
+      container.appendChild(btn);
+    }
+  }
+
+  async function selectMonitor(index) {
+    selectedMonitor = index;
+    $$("#monitor-switcher .seg-btn").forEach((b) => {
+      b.setAttribute("aria-pressed", String(Number(b.dataset.monitor) === selectedMonitor));
+    });
+    const monInfo = availableMonitors.find((m) => m.index === selectedMonitor);
+    if (!streamRunning) {
+      notify(`Выбран: ${monInfo ? monInfo.label : `Экран ${index + 1}`}`);
+      return;
+    }
+    try {
+      const st = await apiJson("api/stream/start", {
+        method: "POST",
+        body: JSON.stringify({
+          monitor: selectedMonitor,
+          fps: Number($("#sel-fps").value),
+          quality: Number($("#sel-quality").value),
+          max_width: Number($("#sel-width").value),
+        }),
+      });
+      syncStreamUi(st, true);
+      $("#screen-stage").focus();
+      notify(`Переключено на: ${monInfo ? monInfo.label : `Экран ${index + 1}`} (${st.backend})`);
+    } catch (err) {
+      notify(`Не удалось переключить экран: ${err.message}`, true);
+    }
+  }
+
   // --- Remote Screen Stream + Low-Latency WebSocket Control ---
-  function syncStreamUi(st) {
+  function syncStreamUi(st, forceReloadFeed = false) {
     const btn = $("#btn-stream-toggle");
     const meta = $("#stream-meta");
     const img = $("#screen-img");
     const empty = $("#screen-empty");
     const wasRunning = streamRunning;
+    const prevMon = activeStreamMonitor;
     streamRunning = Boolean(st.running);
 
     if (streamRunning) {
+      activeStreamMonitor = typeof st.monitor === "number" ? st.monitor : selectedMonitor;
+      selectedMonitor = activeStreamMonitor;
+      $$("#monitor-switcher .seg-btn").forEach((b) => {
+        b.setAttribute("aria-pressed", String(Number(b.dataset.monitor) === selectedMonitor));
+      });
+      const monLabel = activeStreamMonitor < 0 ? "ВСЕ" : `ЭКРАН ${activeStreamMonitor + 1}`;
       btn.textContent = "Остановить экран";
       btn.classList.remove("btn-primary");
       btn.classList.add("btn-danger");
-      meta.textContent = `LIVE · ${(st.backend || "").toUpperCase()} · ${st.capture_fps}/${st.target_fps} FPS · ${st.source_width}×${st.source_height}`;
+      meta.textContent = `LIVE · ${monLabel} · ${(st.backend || "").toUpperCase()} · ${st.capture_fps}/${st.target_fps} FPS · ${st.source_width}×${st.source_height}`;
       meta.classList.add("pill-live");
-      if (!wasRunning || !img.getAttribute("src")) {
-        img.src = apiUrl(`stream.mjpeg?t=${Date.now()}`);
+      if (forceReloadFeed || !wasRunning || prevMon !== activeStreamMonitor || !img.getAttribute("src")) {
+        img.src = apiUrl(`stream.mjpeg?m=${activeStreamMonitor}&t=${Date.now()}`);
       }
       img.hidden = false;
       empty.hidden = true;
@@ -230,12 +293,13 @@
         const st = await apiJson("api/stream/start", {
           method: "POST",
           body: JSON.stringify({
+            monitor: selectedMonitor,
             fps: Number($("#sel-fps").value),
             quality: Number($("#sel-quality").value),
             max_width: Number($("#sel-width").value),
           }),
         });
-        syncStreamUi(st);
+        syncStreamUi(st, true);
         $("#screen-stage").focus();
         notify(`Экран запущен (${st.backend}, ${st.target_fps} FPS)`);
       }
@@ -254,12 +318,13 @@
         const st = await apiJson("api/stream/start", {
           method: "POST",
           body: JSON.stringify({
+            monitor: selectedMonitor,
             fps: Number($("#sel-fps").value),
             quality: Number($("#sel-quality").value),
             max_width: Number($("#sel-width").value),
           }),
         });
-        syncStreamUi(st);
+        syncStreamUi(st, true);
       } catch (err) {
         notify(err.message, true);
       }
@@ -305,7 +370,7 @@
     if (now - lastMoveSent < 16) return; // ~60 Hz mouse move throttling
     lastMoveSent = now;
     const pos = getNormCoords(e);
-    if (pos) sendWs({ type: "mouse", action: "move", x: pos.x, y: pos.y });
+    if (pos) sendWs({ type: "mouse", action: "move", x: pos.x, y: pos.y, monitor: selectedMonitor });
   });
 
   screenImg.addEventListener("pointerdown", (e) => {
@@ -314,7 +379,7 @@
     screenStage.focus();
     const pos = getNormCoords(e);
     if (pos) {
-      sendWs({ type: "mouse", action: "down", button: mouseBtnName(e.button), x: pos.x, y: pos.y });
+      sendWs({ type: "mouse", action: "down", button: mouseBtnName(e.button), x: pos.x, y: pos.y, monitor: selectedMonitor });
     }
   });
 
@@ -323,7 +388,7 @@
     e.preventDefault();
     const pos = getNormCoords(e);
     if (pos) {
-      sendWs({ type: "mouse", action: "up", button: mouseBtnName(e.button), x: pos.x, y: pos.y });
+      sendWs({ type: "mouse", action: "up", button: mouseBtnName(e.button), x: pos.x, y: pos.y, monitor: selectedMonitor });
     }
   });
 
@@ -332,8 +397,28 @@
     e.preventDefault();
     const pos = getNormCoords(e);
     const delta = e.deltaY < 0 ? 120 : -120;
-    sendWs({ type: "scroll", delta, x: pos?.x, y: pos?.y });
+    sendWs({ type: "scroll", delta, x: pos?.x, y: pos?.y, monitor: selectedMonitor });
   }, { passive: false });
+
+  // Windows DisplaySwitch (Win+P) mode selector
+  $("#sel-display-mode").addEventListener("change", async (e) => {
+    const mode = e.target.value;
+    e.target.value = "";
+    if (!mode) return;
+    try {
+      const res = await apiJson("api/display_mode", {
+        method: "POST",
+        body: JSON.stringify({ mode }),
+      });
+      if (Array.isArray(res.monitors)) renderMonitorSwitcher(res.monitors);
+      if (streamRunning) {
+        await selectMonitor(selectedMonitor);
+      }
+      notify(`Режим дисплеев переключён (${mode})`);
+    } catch (err) {
+      notify(`Ошибка переключения дисплеев: ${err.message}`, true);
+    }
+  });
 
   // Direct keyboard control when screen stage has focus
   screenStage.addEventListener("keydown", (e) => {

@@ -16,7 +16,7 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from laptop_mcp import fs_tools, input_tools, sys_tools
 from laptop_mcp.safety import check_destructive_path, resolve_user_path
-from laptop_mcp.screen_tools import stream_manager
+from laptop_mcp.screen_tools import list_monitors, stream_manager
 
 logger = logging.getLogger(__name__)
 
@@ -71,9 +71,41 @@ async def _api_overview(_request: Request) -> JSONResponse:
     try:
         overview = await sys_tools.sys_overview()
         overview["stream"] = stream_manager.status()
+        overview["monitors"] = await asyncio.to_thread(list_monitors)
         return JSONResponse(overview)
     except Exception as exc:
         return _error_json(exc, 500)
+
+
+async def _api_monitors(_request: Request) -> JSONResponse:
+    try:
+        mons = await asyncio.to_thread(list_monitors)
+        return JSONResponse({"monitors": mons, "active_monitor": stream_manager.get_active_monitor()})
+    except Exception as exc:
+        return _error_json(exc, 500)
+
+
+async def _api_display_mode(request: Request) -> JSONResponse:
+    """Switch Windows multi-monitor topology via DisplaySwitch.exe (Win+P equivalent)."""
+    try:
+        body = await _parse_json_body(request)
+        mode = str(body.get("mode", "")).strip().lower()
+        flag_map = {
+            "internal": "/internal",
+            "external": "/external",
+            "extend": "/extend",
+            "clone": "/clone",
+        }
+        if mode not in flag_map:
+            raise ValueError(f"Unsupported display mode: {mode!r}. Use internal, external, extend, or clone.")
+        res = await sys_tools.run_command(
+            f"DisplaySwitch.exe {flag_map[mode]}", shell="cmd", timeout_seconds=15
+        )
+        await asyncio.sleep(1.2)
+        mons = await asyncio.to_thread(list_monitors)
+        return JSONResponse({"ok": res["exit_code"] == 0, "mode": mode, "monitors": mons})
+    except Exception as exc:
+        return _error_json(exc)
 
 
 async def _api_processes(request: Request) -> JSONResponse:
@@ -329,19 +361,23 @@ async def _ws_input(websocket: WebSocket) -> None:
             kind = msg.get("type")
             try:
                 if kind == "mouse":
+                    mon_val = msg.get("monitor")
                     await asyncio.to_thread(
                         input_tools.mouse_action,
                         action=msg.get("action", "move"),
                         x_norm=float(msg.get("x", 0.0)),
                         y_norm=float(msg.get("y", 0.0)),
                         button=msg.get("button", "left"),
+                        monitor=int(mon_val) if mon_val is not None else None,
                     )
                 elif kind == "scroll":
+                    mon_val = msg.get("monitor")
                     await asyncio.to_thread(
                         input_tools.mouse_scroll,
                         delta=int(msg.get("delta", 0)),
                         x_norm=msg.get("x"),
                         y_norm=msg.get("y"),
+                        monitor=int(mon_val) if mon_val is not None else None,
                     )
                 elif kind == "key":
                     await asyncio.to_thread(
@@ -373,6 +409,8 @@ def get_routes() -> list[BaseRoute]:
         Route("/app", _app_index, methods=["GET"]),
         Route("/static/{filename:str}", _static_asset, methods=["GET"]),
         Route("/api/overview", _api_overview, methods=["GET"]),
+        Route("/api/monitors", _api_monitors, methods=["GET"]),
+        Route("/api/display_mode", _api_display_mode, methods=["POST"]),
         Route("/api/processes", _api_processes, methods=["GET"]),
         Route("/api/processes/kill", _api_process_kill, methods=["POST"]),
         Route("/api/startup", _api_startup, methods=["GET"]),

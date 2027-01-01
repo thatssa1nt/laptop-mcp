@@ -1,7 +1,8 @@
-"""On-demand high-FPS Windows screen capture (DXcam DXGI up to 120 FPS + mss fallback).
+"""On-demand high-FPS multi-monitor Windows screen capture (DXcam DXGI up to 120 FPS + mss).
 
-Completely inactive at startup (0% CPU / 0 extra RAM) until explicitly started via
-`screen_stream_start` or triggered for a single shot via `screen_snapshot`.
+Supports switching between individual displays (monitor=0, 1, ...) via DXGI Desktop Duplication
+and combined multi-display virtual desktop (monitor=-1) via mss.
+Completely inactive at startup (0% CPU / 0 extra RAM) until explicitly started.
 """
 
 from __future__ import annotations
@@ -10,6 +11,7 @@ import asyncio
 import base64
 import io
 import logging
+import re
 import threading
 import time
 from dataclasses import dataclass
@@ -24,6 +26,118 @@ from laptop_mcp.safety import resolve_user_path
 logger = logging.getLogger(__name__)
 
 BackendName = Literal["auto", "dxcam", "mss"]
+
+# Common EDID PNP vendor IDs -> friendly labels for UI monitor switcher
+_EDID_VENDORS: dict[str, str] = {
+    "SNY": "Sony TV",
+    "SAM": "Samsung",
+    "GSM": "LG",
+    "LGD": "LG",
+    "PHL": "Philips",
+    "DEL": "Dell",
+    "ACR": "Acer",
+    "AUS": "ASUS",
+    "ACI": "ASUS",
+    "BNQ": "BenQ",
+    "HWP": "HP",
+    "LEN": "Lenovo",
+    "AUO": "Встроенный",
+    "BOE": "Встроенный",
+    "CMN": "Встроенный",
+    "SHP": "Sharp",
+    "HIS": "Hisense",
+    "TCL": "TCL",
+    "AOC": "AOC",
+    "MSI": "MSI",
+    "VSC": "ViewSonic",
+}
+
+
+def _open_mss() -> Any:
+    """Instantiate mss cleanly without deprecation warnings on mss >= 10."""
+    cls = getattr(mss, "MSS", None)
+    return cls() if cls is not None else mss.mss()
+
+
+def _guess_monitor_tag(raw_mon: dict[str, Any]) -> str:
+    unique_id = str(raw_mon.get("unique_id", "") or "")
+    m = re.search(r"DISPLAY#([A-Z]{3})[0-9A-F]{4}#", unique_id, re.IGNORECASE)
+    if m:
+        code = m.group(1).upper()
+        if code in _EDID_VENDORS:
+            return _EDID_VENDORS[code]
+    return ""
+
+
+def list_monitors() -> list[dict[str, Any]]:
+    """Return all active displays (index 0, 1, ...) plus combined view (index -1) when multi-monitor."""
+    with _open_mss() as sct:
+        raw_list = list(sct.monitors)
+
+    if not raw_list:
+        return []
+
+    physical = raw_list[1:] if len(raw_list) > 1 else raw_list
+    monitors: list[dict[str, Any]] = []
+    for idx, mon in enumerate(physical):
+        w = int(mon["width"])
+        h = int(mon["height"])
+        left = int(mon["left"])
+        top = int(mon["top"])
+        is_primary = bool(mon.get("is_primary", idx == 0))
+        tag = _guess_monitor_tag(mon)
+        parts = [f"Экран {idx + 1}", f"{w}×{h}"]
+        if tag:
+            parts.append(tag)
+        elif is_primary:
+            parts.append("Основной")
+        monitors.append(
+            {
+                "index": idx,
+                "label": " · ".join(parts),
+                "width": w,
+                "height": h,
+                "left": left,
+                "top": top,
+                "is_primary": is_primary,
+                "is_all": False,
+                "vendor_hint": tag,
+            }
+        )
+
+    if len(physical) > 1:
+        v = raw_list[0]
+        monitors.append(
+            {
+                "index": -1,
+                "label": f"Все экраны · {int(v['width'])}×{int(v['height'])}",
+                "width": int(v["width"]),
+                "height": int(v["height"]),
+                "left": int(v["left"]),
+                "top": int(v["top"]),
+                "is_primary": False,
+                "is_all": True,
+                "vendor_hint": "Virtual Desktop",
+            }
+        )
+    return monitors
+
+
+def get_monitor_rect(monitor: int) -> tuple[int, int, int, int]:
+    """Return `(left, top, width, height)` in Windows Virtual Desktop pixels for `monitor`."""
+    with _open_mss() as sct:
+        raw_list = list(sct.monitors)
+    if not raw_list:
+        return (0, 0, 1920, 1080)
+    if monitor < 0:
+        m = raw_list[0]
+    else:
+        idx = monitor + 1
+        if idx < len(raw_list):
+            m = raw_list[idx]
+        else:
+            m = raw_list[1] if len(raw_list) > 1 else raw_list[0]
+    return (int(m["left"]), int(m["top"]), int(m["width"]), int(m["height"]))
 
 
 def _encode_jpeg_from_bgra(
@@ -54,6 +168,8 @@ class StreamState:
     max_width: int = 1280
     width: int = 0
     height: int = 0
+    rect_left: int = 0
+    rect_top: int = 0
     capture_fps: float = 0.0
     frame_seq: int = 0
     active_viewers: int = 0
@@ -79,6 +195,23 @@ class ScreenStreamManager:
         self._encoded_jpeg: bytes = b""
         self._frame_cond = threading.Condition()
 
+    def get_active_monitor(self) -> int:
+        with self._lock:
+            return self._state.monitor
+
+    def get_capture_rect(self) -> tuple[int, int, int, int]:
+        """Return `(left, top, width, height)` of the currently streamed monitor."""
+        with self._lock:
+            if self._state.running and self._state.width > 0 and self._state.height > 0:
+                return (
+                    self._state.rect_left,
+                    self._state.rect_top,
+                    self._state.width,
+                    self._state.height,
+                )
+            mon = self._state.monitor
+        return get_monitor_rect(mon)
+
     def status(self) -> dict[str, Any]:
         with self._lock:
             uptime = (
@@ -96,6 +229,12 @@ class ScreenStreamManager:
                 "max_width": self._state.max_width,
                 "source_width": self._state.width,
                 "source_height": self._state.height,
+                "capture_rect": {
+                    "left": self._state.rect_left,
+                    "top": self._state.rect_top,
+                    "width": self._state.width,
+                    "height": self._state.height,
+                },
                 "frame_seq": self._state.frame_seq,
                 "active_viewers": self._state.active_viewers,
                 "uptime_sec": uptime,
@@ -114,7 +253,9 @@ class ScreenStreamManager:
         fps = max(1, min(int(fps), 120))
         quality = max(25, min(int(quality), 95))
         max_width = max(0, min(int(max_width), 3840))
-        monitor = max(0, int(monitor))
+        monitor = max(-1, int(monitor))
+
+        rect_left, rect_top, rect_w, rect_h = get_monitor_rect(monitor)
 
         with self._lock:
             if self._state.running:
@@ -126,7 +267,9 @@ class ScreenStreamManager:
             self._encoded_seq = -1
             self._encoded_jpeg = b""
 
-            chosen_backend, cam, err = self._init_backend(backend, monitor, fps)
+            # Combined virtual desktop (monitor == -1) uses mss; individual displays prefer DXcam
+            effective_backend: BackendName = "mss" if monitor < 0 else backend
+            chosen_backend, cam, err = self._init_backend(effective_backend, monitor, fps)
             self._dxcam_camera = cam
             self._state = StreamState(
                 running=True,
@@ -135,6 +278,10 @@ class ScreenStreamManager:
                 target_fps=fps,
                 quality=quality,
                 max_width=max_width,
+                width=rect_w,
+                height=rect_h,
+                rect_left=rect_left,
+                rect_top=rect_top,
                 started_at=time.monotonic(),
                 last_error=err,
             )
@@ -146,7 +293,6 @@ class ScreenStreamManager:
             )
             self._thread.start()
 
-        # Wait briefly for the first frame so resolution is known immediately
         deadline = time.monotonic() + 1.5
         while time.monotonic() < deadline:
             with self._lock:
@@ -183,7 +329,7 @@ class ScreenStreamManager:
     def _init_backend(
         self, backend: BackendName, monitor: int, fps: int
     ) -> tuple[str, Any, str | None]:
-        if backend in ("auto", "dxcam"):
+        if backend in ("auto", "dxcam") and monitor >= 0:
             try:
                 import dxcam
 
@@ -196,9 +342,9 @@ class ScreenStreamManager:
                     cam.start(target_fps=fps, video_mode=True)
                     return "dxcam", cam, None
             except Exception as exc:
-                logger.warning("DXcam init failed (%s); falling back to mss.", exc)
+                logger.warning("DXcam init failed for monitor %s (%s); falling back to mss.", monitor, exc)
                 if backend == "dxcam":
-                    raise RuntimeError(f"DXcam initialization failed: {exc}") from exc
+                    raise RuntimeError(f"DXcam initialization failed for monitor {monitor}: {exc}") from exc
                 return "mss", None, f"dxcam fallback: {exc}"
         return "mss", None, None
 
@@ -226,9 +372,9 @@ class ScreenStreamManager:
         fps_window_start = time.monotonic()
         fps_frames = 0
 
-        sct: mss.mss | None = None
+        sct: Any = None
         if backend == "mss":
-            sct = mss.mss()
+            sct = _open_mss()
 
         try:
             while not self._stop_event.is_set():
@@ -244,7 +390,10 @@ class ScreenStreamManager:
                             h, w = int(frame.shape[0]), int(frame.shape[1])
                             frame_bytes = frame
                     elif sct is not None:
-                        mon_idx = monitor + 1 if (monitor + 1) < len(sct.monitors) else 0
+                        if monitor < 0:
+                            mon_idx = 0
+                        else:
+                            mon_idx = monitor + 1 if (monitor + 1) < len(sct.monitors) else 0
                         grab = sct.grab(sct.monitors[mon_idx])
                         w, h = int(grab.width), int(grab.height)
                         frame_bytes = grab.raw
@@ -252,13 +401,12 @@ class ScreenStreamManager:
                     with self._lock:
                         self._state.last_error = str(exc)
                     if backend == "dxcam":
-                        # Auto-fallback to mss mid-stream if DXGI loses desktop (e.g. UAC/lock)
                         logger.warning("DXcam frame error (%s); switching to mss.", exc)
                         with self._lock:
                             self._release_dxcam()
                             backend = "mss"
                             self._state.backend = "mss"
-                        sct = mss.mss()
+                        sct = _open_mss()
                     time.sleep(0.05)
                     continue
 
@@ -330,9 +478,10 @@ class ScreenStreamManager:
         save_path: str | None = None,
         include_base64: bool = True,
     ) -> dict[str, Any]:
-        """Capture a single screenshot without leaving a background stream running."""
+        """Capture a single screenshot of `monitor` (0, 1, ... or -1 for all) without starting a stream."""
         quality = max(25, min(int(quality), 95))
         max_width = max(0, min(int(max_width), 3840))
+        monitor = max(-1, int(monitor))
 
         jpeg: bytes | None = None
         used_backend = "none"
@@ -340,14 +489,17 @@ class ScreenStreamManager:
         h = 0
 
         with self._lock:
-            if self._state.running and self._latest_bgra is not None:
+            if (
+                self._state.running
+                and self._state.monitor == monitor
+                and self._latest_bgra is not None
+            ):
                 raw = self._latest_bgra
                 w, h = self._latest_w, self._latest_h
                 used_backend = self._state.backend
                 jpeg = _encode_jpeg_from_bgra(raw, w, h, max_width=max_width, quality=quality)
 
-        if jpeg is None:
-            # One-shot capture: try dxcam first, fall back to mss
+        if jpeg is None and monitor >= 0:
             try:
                 import dxcam
 
@@ -374,8 +526,8 @@ class ScreenStreamManager:
                 jpeg = None
 
         if jpeg is None:
-            with mss.mss() as sct:
-                mon_idx = monitor + 1 if (monitor + 1) < len(sct.monitors) else 0
+            with _open_mss() as sct:
+                mon_idx = 0 if monitor < 0 else (monitor + 1 if (monitor + 1) < len(sct.monitors) else 0)
                 grab = sct.grab(sct.monitors[mon_idx])
                 w, h = int(grab.width), int(grab.height)
                 jpeg = _encode_jpeg_from_bgra(
@@ -391,6 +543,7 @@ class ScreenStreamManager:
             saved_to = str(dest)
 
         result: dict[str, Any] = {
+            "monitor": monitor,
             "backend": used_backend,
             "source_width": w,
             "source_height": h,
@@ -457,12 +610,12 @@ VIEWER_HTML = """<!doctype html>
 </head>
 <body>
   <header>
-    <div><strong>laptop-mcp</strong> Live Screen</div>
+    <div><strong>laptop-mcp</strong> Live Screen · <a href="app" style="color:#58a6ff">Open Full Admin App</a></div>
     <div id="meta"><span id="badge" class="badge off">Checking...</span></div>
   </header>
   <main>
     <img id="feed" alt="Live laptop screen" style="display:none" />
-    <div id="notice">Screen stream is stopped to save laptop CPU/RAM.<br/>Call <code>screen_stream_start</code> via MCP to begin streaming.</div>
+    <div id="notice">Screen stream is stopped to save laptop CPU/RAM.<br/>Call <code>screen_stream_start</code> via MCP or open <a href="app" style="color:#58a6ff">Full Admin App</a>.</div>
   </main>
   <script>
     const feed = document.getElementById('feed');
@@ -474,7 +627,7 @@ VIEWER_HTML = """<!doctype html>
         const r = await fetch('stream_status.json', { cache: 'no-store' });
         const s = await r.json();
         if (s.running) {
-          meta.innerHTML = `<span class="badge on">LIVE · ${s.backend.toUpperCase()} · ${s.capture_fps} / ${s.target_fps} FPS · ${s.source_width}x${s.source_height}</span>`;
+          meta.innerHTML = `<span class="badge on">LIVE · M${s.monitor} · ${s.backend.toUpperCase()} · ${s.capture_fps} / ${s.target_fps} FPS · ${s.source_width}x${s.source_height}</span>`;
           if (!streaming) {
             streaming = true;
             feed.src = 'stream.mjpeg?t=' + Date.now();

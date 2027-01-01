@@ -153,9 +153,31 @@ def test_input_websocket_auth_and_ping(app_server: tuple[str, int]) -> None:
 
 
 def test_input_tools_coordinate_and_unicode_helpers() -> None:
-    assert input_tools._norm_to_abs(-0.5, 1.5) == (0, 65535)
-    assert input_tools._norm_to_abs(0.5, 0.5) == (32768, 32768)
+    assert input_tools._norm_to_abs(-0.5, 1.5) == (0, 65535, 0)
+    assert input_tools._norm_to_abs(0.5, 0.5) == (32768, 32768, 0)
+
+    # Multi-monitor virtual desktop mapping: Monitor 1 (1366x768) + Monitor 2 Sony TV (1360x768 at x=1366)
+    vdesk = (0, 0, 2726, 768)
+    mon2 = (1366, 0, 1360, 768)
+    dx_left, dy_top, vflag = input_tools._norm_to_abs(0.0, 0.0, monitor_rect=mon2, virtual_bounds=vdesk)
+    assert vflag == input_tools.MOUSEEVENTF_VIRTUALDESK
+    assert 32800 <= dx_left <= 32900  # ~50.1% across 2726px virtual desktop
+    assert dy_top == 0
+
+    dx_right, dy_bot, _ = input_tools._norm_to_abs(1.0, 1.0, monitor_rect=mon2, virtual_bounds=vdesk)
+    assert dx_right == 65535
+    assert dy_bot == 65535
+
     uni = input_tools._unicode_inputs("Привет")
     assert len(uni) == 12  # 6 chars * (keydown + keyup)
     assert input_tools.KEY_TO_VK["enter"] == 0x0D
     assert input_tools.KEY_TO_VK["win"] == 0x5B
+
+
+def test_monitors_endpoint(app_server: tuple[str, int]) -> None:
+    base, _ = app_server
+    r = httpx.get(f"{base}/s/{TEST_TOKEN}/api/monitors", timeout=10.0)
+    assert r.status_code == 200
+    data = r.json()
+    assert len(data["monitors"]) >= 1
+    assert data["monitors"][0]["index"] == 0

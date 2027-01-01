@@ -26,7 +26,7 @@ from laptop_mcp.config import (
     detect_lan_ipv4_addresses,
     load_config,
 )
-from laptop_mcp.screen_tools import VIEWER_HTML, stream_manager
+from laptop_mcp.screen_tools import VIEWER_HTML, list_monitors, stream_manager
 
 SERVER_INSTRUCTIONS = (
     "Remote Windows laptop administration, optimization, and on-demand screen viewing MCP server. "
@@ -267,6 +267,11 @@ def create_mcp_server() -> MCPServer:
         return await asyncio.to_thread(stream_manager.stop)
 
     @mcp.tool()
+    def screen_monitors() -> dict[str, Any]:
+        """List all connected monitors (0=Primary, 1=Second/TV, -1=All combined) with resolutions and coordinates."""
+        return {"monitors": list_monitors(), "active_monitor": stream_manager.get_active_monitor()}
+
+    @mcp.tool()
     def screen_stream_status() -> dict[str, Any]:
         """Check whether the live screen stream is running, active backend (dxcam/mss), FPS, and viewer URLs."""
         info = stream_manager.status()
@@ -281,14 +286,16 @@ def create_mcp_server() -> MCPServer:
         y_norm: float,
         button: Literal["left", "right", "middle"] = "left",
         action: Literal["click", "dblclick", "move"] = "click",
+        monitor: int | None = None,
     ) -> dict[str, Any]:
-        """Click or move the mouse at normalized screen coordinates (0.0..1.0)."""
+        """Click or move the mouse at normalized screen coordinates (0.0..1.0) on the chosen monitor (0, 1, or -1)."""
         return await asyncio.to_thread(
             input_tools.mouse_action,
             action=action,
             x_norm=x_norm,
             y_norm=y_norm,
             button=button,
+            monitor=monitor,
         )
 
     @mcp.tool()

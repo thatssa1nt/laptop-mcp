@@ -73,6 +73,9 @@
           <div class="toolbar">
             <div class="toolbar-group">
               <button type="button" class="btn btn-primary" id="btn-stream-toggle">Включить экран</button>
+              <div class="seg-group" id="monitor-switcher" role="group" aria-label="Выбор монитора">
+                <button type="button" class="seg-btn" data-monitor="0" aria-pressed="true">Экран 1</button>
+              </div>
               <label class="inline-field">
                 <span>FPS</span>
                 <select id="sel-fps">
@@ -110,7 +113,7 @@
             </div>
           </div>
 
-          <div class="hotkey-bar" aria-label="Быстрые сочетания клавиш">
+          <div class="hotkey-bar" aria-label="Быстрые сочетания клавиш и режимы экранов">
             <button type="button" class="chip" data-hotkey="win">Win</button>
             <button type="button" class="chip" data-hotkey="win,r">Win+R</button>
             <button type="button" class="chip" data-hotkey="alt,tab">Alt+Tab</button>
@@ -118,6 +121,16 @@
             <button type="button" class="chip" data-hotkey="win,d">Рабочий стол</button>
             <button type="button" class="chip" data-hotkey="alt,f4">Alt+F4</button>
             <button type="button" class="chip" id="btn-quick-paste">Вставить буфер ПК</button>
+            <label class="inline-field" title="Переключить режим мониторов Windows (аналог Win+P)">
+              <span>Win+P</span>
+              <select id="sel-display-mode">
+                <option value="">Режим дисплеев...</option>
+                <option value="extend">Расширить (оба экрана)</option>
+                <option value="clone">Дублировать</option>
+                <option value="internal">Только экран ноута</option>
+                <option value="external">Только 2-й экран (ТВ)</option>
+              </select>
+            </label>
             <form class="quick-type-form" id="quick-type-form">
               <label for="quick-type-input" class="sr-only">Отправить текст на ноут</label>
               <input id="quick-type-input" type="text" placeholder="Отправить текст (RU/EN) и Enter..." autocomplete="off" />

@@ -30,7 +30,13 @@ MOUSEEVENTF_RIGHTUP = 0x0010
 MOUSEEVENTF_MIDDLEDOWN = 0x0020
 MOUSEEVENTF_MIDDLEUP = 0x0040
 MOUSEEVENTF_WHEEL = 0x0800
+MOUSEEVENTF_VIRTUALDESK = 0x4000
 MOUSEEVENTF_ABSOLUTE = 0x8000
+
+SM_XVIRTUALSCREEN = 76
+SM_YVIRTUALSCREEN = 77
+SM_CXVIRTUALSCREEN = 78
+SM_CYVIRTUALSCREEN = 79
 
 KEYEVENTF_EXTENDEDKEY = 0x0001
 KEYEVENTF_KEYUP = 0x0002
@@ -153,21 +159,69 @@ def _send_inputs(items: list[INPUT]) -> int:
     return int(user32.SendInput(len(items), arr, ctypes.sizeof(INPUT)))
 
 
-def _norm_to_abs(x_norm: float, y_norm: float) -> tuple[int, int]:
+def _get_virtual_desktop_bounds() -> tuple[int, int, int, int]:
+    """Return `(left, top, width, height)` of the Windows virtual desktop spanning all monitors."""
+    if os.name != "nt" or user32 is None:
+        return (0, 0, 1920, 1080)
+    vx = int(user32.GetSystemMetrics(SM_XVIRTUALSCREEN))
+    vy = int(user32.GetSystemMetrics(SM_YVIRTUALSCREEN))
+    vw = max(1, int(user32.GetSystemMetrics(SM_CXVIRTUALSCREEN)))
+    vh = max(1, int(user32.GetSystemMetrics(SM_CYVIRTUALSCREEN)))
+    return (vx, vy, vw, vh)
+
+
+def _norm_to_abs(
+    x_norm: float,
+    y_norm: float,
+    monitor_rect: tuple[int, int, int, int] | None = None,
+    virtual_bounds: tuple[int, int, int, int] | None = None,
+) -> tuple[int, int, int]:
+    """Convert normalized (0..1) coordinates on a specific monitor to Win32 absolute coordinates.
+
+    Returns `(dx, dy, extra_flags)` where `extra_flags` includes `MOUSEEVENTF_VIRTUALDESK`
+    when mapping across a multi-monitor virtual desktop.
+    """
     cx = max(0.0, min(1.0, float(x_norm)))
     cy = max(0.0, min(1.0, float(y_norm)))
-    return int(round(cx * 65535)), int(round(cy * 65535))
+
+    if monitor_rect is None:
+        return int(round(cx * 65535)), int(round(cy * 65535)), 0
+
+    ml, mt, mw, mh = monitor_rect
+    vx, vy, vw, vh = virtual_bounds if virtual_bounds is not None else _get_virtual_desktop_bounds()
+    px = ml + cx * max(1, mw - 1)
+    py = mt + cy * max(1, mh - 1)
+    dx = max(0, min(65535, int(round(((px - vx) / max(1, vw - 1)) * 65535))))
+    dy = max(0, min(65535, int(round(((py - vy) / max(1, vh - 1)) * 65535))))
+    return dx, dy, MOUSEEVENTF_VIRTUALDESK
 
 
-def mouse_move(x_norm: float, y_norm: float) -> dict[str, Any]:
-    """Move cursor to normalized screen coordinates (0.0..1.0)."""
-    dx, dy = _norm_to_abs(x_norm, y_norm)
+def _resolve_monitor_rect(monitor: int | None) -> tuple[int, int, int, int] | None:
+    if os.name != "nt":
+        return None
+    from laptop_mcp.screen_tools import get_monitor_rect, stream_manager
+
+    if monitor is None:
+        return stream_manager.get_capture_rect()
+    return get_monitor_rect(monitor)
+
+
+def mouse_move(x_norm: float, y_norm: float, monitor: int | None = None) -> dict[str, Any]:
+    """Move cursor to normalized screen coordinates (0.0..1.0) on the target monitor."""
+    dx, dy, vflag = _norm_to_abs(x_norm, y_norm, _resolve_monitor_rect(monitor))
     inp = INPUT(
         type=INPUT_MOUSE,
-        mi=MOUSEINPUT(dx=dx, dy=dy, mouseData=0, dwFlags=MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, time=0, dwExtraInfo=0),
+        mi=MOUSEINPUT(
+            dx=dx,
+            dy=dy,
+            mouseData=0,
+            dwFlags=MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | vflag,
+            time=0,
+            dwExtraInfo=0,
+        ),
     )
     _send_inputs([inp])
-    return {"ok": True, "x": round(x_norm, 4), "y": round(y_norm, 4)}
+    return {"ok": True, "x": round(x_norm, 4), "y": round(y_norm, 4), "monitor": monitor}
 
 
 def mouse_action(
@@ -175,9 +229,10 @@ def mouse_action(
     x_norm: float,
     y_norm: float,
     button: Literal["left", "right", "middle"] = "left",
+    monitor: int | None = None,
 ) -> dict[str, Any]:
-    """Perform mouse move, button down/up, click, or double-click at normalized coords."""
-    dx, dy = _norm_to_abs(x_norm, y_norm)
+    """Perform mouse move, button down/up, click, or double-click at normalized coords on target monitor."""
+    dx, dy, vflag = _norm_to_abs(x_norm, y_norm, _resolve_monitor_rect(monitor))
 
     down_flag, up_flag = {
         "left": (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
@@ -185,7 +240,7 @@ def mouse_action(
         "middle": (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
     }[button]
 
-    move_flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE
+    move_flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | vflag
     items: list[INPUT] = []
 
     if action == "move":
@@ -203,16 +258,32 @@ def mouse_action(
             items.append(INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dx=dx, dy=dy, mouseData=0, dwFlags=move_flags | up_flag, time=0, dwExtraInfo=0)))
 
     _send_inputs(items)
-    return {"ok": True, "action": action, "button": button, "x": round(x_norm, 4), "y": round(y_norm, 4)}
+    return {"ok": True, "action": action, "button": button, "x": round(x_norm, 4), "y": round(y_norm, 4), "monitor": monitor}
 
 
-def mouse_scroll(delta: int, x_norm: float | None = None, y_norm: float | None = None) -> dict[str, Any]:
+def mouse_scroll(
+    delta: int,
+    x_norm: float | None = None,
+    y_norm: float | None = None,
+    monitor: int | None = None,
+) -> dict[str, Any]:
     """Scroll mouse wheel vertically (`delta > 0` scrolls up, `delta < 0` scrolls down)."""
     items: list[INPUT] = []
     if x_norm is not None and y_norm is not None:
-        dx, dy = _norm_to_abs(x_norm, y_norm)
-        items.append(INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dx=dx, dy=dy, mouseData=0, dwFlags=MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, time=0, dwExtraInfo=0)))
-    # Clamp wheel delta to safe range and convert signed int to DWORD
+        dx, dy, vflag = _norm_to_abs(x_norm, y_norm, _resolve_monitor_rect(monitor))
+        items.append(
+            INPUT(
+                type=INPUT_MOUSE,
+                mi=MOUSEINPUT(
+                    dx=dx,
+                    dy=dy,
+                    mouseData=0,
+                    dwFlags=MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | vflag,
+                    time=0,
+                    dwExtraInfo=0,
+                ),
+            )
+        )
     wheel = max(-1200, min(1200, int(delta)))
     items.append(
         INPUT(
