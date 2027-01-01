@@ -271,6 +271,28 @@ class ScreenStreamManager:
             effective_backend: BackendName = "mss" if monitor < 0 else backend
             chosen_backend, cam, err = self._init_backend(effective_backend, monitor, fps)
             self._dxcam_camera = cam
+
+            # Seed the first frame immediately via mss so completely static secondary monitors
+            # (where DXGI Desktop Duplication waits for a screen dirty rect) render on frame 1.
+            seed_bgra: Any = None
+            seed_w = rect_w
+            seed_h = rect_h
+            seed_seq = 0
+            try:
+                with _open_mss() as sct:
+                    mon_idx = 0 if monitor < 0 else (monitor + 1 if (monitor + 1) < len(sct.monitors) else 0)
+                    grab = sct.grab(sct.monitors[mon_idx])
+                    seed_w, seed_h = int(grab.width), int(grab.height)
+                    seed_bgra = grab.raw
+                    seed_seq = 1
+            except Exception as seed_exc:
+                logger.debug("Initial mss frame seed skipped: %s", seed_exc)
+
+            self._latest_bgra = seed_bgra
+            self._latest_w = seed_w
+            self._latest_h = seed_h
+            self._latest_seq = seed_seq
+
             self._state = StreamState(
                 running=True,
                 backend=chosen_backend,
@@ -278,10 +300,11 @@ class ScreenStreamManager:
                 target_fps=fps,
                 quality=quality,
                 max_width=max_width,
-                width=rect_w,
-                height=rect_h,
+                width=seed_w,
+                height=seed_h,
                 rect_left=rect_left,
                 rect_top=rect_top,
+                frame_seq=seed_seq,
                 started_at=time.monotonic(),
                 last_error=err,
             )
