@@ -181,8 +181,10 @@ class ScreenStreamManager:
     """Manages on-demand screen snapshots and high-FPS DXGI/mss capture threads."""
 
     def __init__(self) -> None:
+        self._lifecycle_lock = threading.Lock()
         self._lock = threading.RLock()
         self._state = StreamState()
+        self._gen: int = 0
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._dxcam_camera: Any = None
@@ -241,6 +243,32 @@ class ScreenStreamManager:
                 "last_error": self._state.last_error,
             }
 
+    def _stop_unlocked(self) -> bool:
+        """Stop any running capture thread cleanly without holding `self._lock` during join."""
+        with self._lock:
+            was_running = self._state.running
+            self._gen += 1
+            self._stop_event.set()
+            thread = self._thread
+            self._thread = None
+
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=3.0)
+
+        with self._lock:
+            cam = self._dxcam_camera
+            self._dxcam_camera = None
+            self._latest_bgra = None
+            self._encoded_jpeg = b""
+            self._encoded_seq = -1
+            self._state.running = False
+            self._state.capture_fps = 0.0
+
+        self._release_camera_obj(cam)
+        with self._frame_cond:
+            self._frame_cond.notify_all()
+        return was_running
+
     def start(
         self,
         *,
@@ -257,20 +285,12 @@ class ScreenStreamManager:
 
         rect_left, rect_top, rect_w, rect_h = get_monitor_rect(monitor)
 
-        with self._lock:
-            if self._state.running:
-                self.stop()
+        with self._lifecycle_lock:
+            self._stop_unlocked()
 
-            self._stop_event.clear()
-            self._latest_bgra = None
-            self._latest_seq = 0
-            self._encoded_seq = -1
-            self._encoded_jpeg = b""
-
-            # Combined virtual desktop (monitor == -1) uses mss; individual displays prefer DXcam
+            stop_event = threading.Event()
             effective_backend: BackendName = "mss" if monitor < 0 else backend
             chosen_backend, cam, err = self._init_backend(effective_backend, monitor, fps)
-            self._dxcam_camera = cam
 
             # Seed the first frame immediately via mss so completely static secondary monitors
             # (where DXGI Desktop Duplication waits for a screen dirty rect) render on frame 1.
@@ -288,66 +308,57 @@ class ScreenStreamManager:
             except Exception as seed_exc:
                 logger.debug("Initial mss frame seed skipped: %s", seed_exc)
 
-            self._latest_bgra = seed_bgra
-            self._latest_w = seed_w
-            self._latest_h = seed_h
-            self._latest_seq = seed_seq
-
-            self._state = StreamState(
-                running=True,
-                backend=chosen_backend,
-                monitor=monitor,
-                target_fps=fps,
-                quality=quality,
-                max_width=max_width,
-                width=seed_w,
-                height=seed_h,
-                rect_left=rect_left,
-                rect_top=rect_top,
-                frame_seq=seed_seq,
-                started_at=time.monotonic(),
-                last_error=err,
-            )
-
-            self._thread = threading.Thread(
-                target=self._capture_loop,
-                name="laptop-mcp-screen-capture",
-                daemon=True,
-            )
-            self._thread.start()
-
-        deadline = time.monotonic() + 1.5
-        while time.monotonic() < deadline:
             with self._lock:
-                if self._state.frame_seq > 0 or not self._state.running:
-                    break
-            time.sleep(0.03)
+                self._gen += 1
+                gen = self._gen
+                self._stop_event = stop_event
+                self._dxcam_camera = cam
+                self._latest_bgra = seed_bgra
+                self._latest_w = seed_w
+                self._latest_h = seed_h
+                self._latest_seq = seed_seq
+                self._encoded_seq = -1
+                self._encoded_jpeg = b""
+                self._state = StreamState(
+                    running=True,
+                    backend=chosen_backend,
+                    monitor=monitor,
+                    target_fps=fps,
+                    quality=quality,
+                    max_width=max_width,
+                    width=seed_w,
+                    height=seed_h,
+                    rect_left=rect_left,
+                    rect_top=rect_top,
+                    frame_seq=seed_seq,
+                    started_at=time.monotonic(),
+                    last_error=err,
+                )
 
-        return self.status()
+                thread = threading.Thread(
+                    target=self._capture_loop,
+                    args=(gen, stop_event, chosen_backend, cam, monitor, fps),
+                    name=f"laptop-mcp-screen-{gen}",
+                    daemon=True,
+                )
+                self._thread = thread
+                thread.start()
+
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline:
+                with self._lock:
+                    if self._state.frame_seq > 0 or not self._state.running:
+                        break
+                time.sleep(0.02)
+
+            return self.status()
 
     def stop(self) -> dict[str, Any]:
-        with self._lock:
-            was_running = self._state.running
-            self._stop_event.set()
-            thread = self._thread
-            self._thread = None
-
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=3.0)
-
-        with self._lock:
-            self._release_dxcam()
-            self._latest_bgra = None
-            self._encoded_jpeg = b""
-            self._encoded_seq = -1
-            self._state.running = False
-            self._state.capture_fps = 0.0
-            with self._frame_cond:
-                self._frame_cond.notify_all()
-
-        info = self.status()
-        info["was_running"] = was_running
-        return info
+        with self._lifecycle_lock:
+            was_running = self._stop_unlocked()
+            info = self.status()
+            info["was_running"] = was_running
+            return info
 
     def _init_backend(
         self, backend: BackendName, monitor: int, fps: int
@@ -371,26 +382,29 @@ class ScreenStreamManager:
                 return "mss", None, f"dxcam fallback: {exc}"
         return "mss", None, None
 
-    def _release_dxcam(self) -> None:
-        cam = self._dxcam_camera
-        self._dxcam_camera = None
-        if cam is not None:
-            try:
-                if getattr(cam, "is_capturing", False):
-                    cam.stop()
-            except Exception:
-                pass
-            try:
-                cam.release()
-            except Exception:
-                pass
+    @staticmethod
+    def _release_camera_obj(cam: Any) -> None:
+        if cam is None:
+            return
+        try:
+            if getattr(cam, "is_capturing", False):
+                cam.stop()
+        except Exception:
+            pass
+        try:
+            cam.release()
+        except Exception:
+            pass
 
-    def _capture_loop(self) -> None:
-        with self._lock:
-            backend = self._state.backend
-            monitor = self._state.monitor
-            target_fps = self._state.target_fps
-
+    def _capture_loop(
+        self,
+        gen: int,
+        stop_event: threading.Event,
+        backend: str,
+        cam: Any,
+        monitor: int,
+        target_fps: int,
+    ) -> None:
         interval = 1.0 / max(1, target_fps)
         fps_window_start = time.monotonic()
         fps_frames = 0
@@ -400,15 +414,15 @@ class ScreenStreamManager:
             sct = _open_mss()
 
         try:
-            while not self._stop_event.is_set():
+            while not stop_event.is_set():
                 loop_start = time.monotonic()
                 frame_bytes: Any = None
                 w = 0
                 h = 0
 
                 try:
-                    if backend == "dxcam" and self._dxcam_camera is not None:
-                        frame = self._dxcam_camera.get_latest_frame()
+                    if backend == "dxcam" and cam is not None:
+                        frame = cam.get_latest_frame()
                         if frame is not None:
                             h, w = int(frame.shape[0]), int(frame.shape[1])
                             frame_bytes = frame
@@ -422,13 +436,17 @@ class ScreenStreamManager:
                         frame_bytes = grab.raw
                 except Exception as exc:
                     with self._lock:
-                        self._state.last_error = str(exc)
+                        if self._gen == gen:
+                            self._state.last_error = str(exc)
                     if backend == "dxcam":
                         logger.warning("DXcam frame error (%s); switching to mss.", exc)
+                        self._release_camera_obj(cam)
+                        cam = None
+                        backend = "mss"
                         with self._lock:
-                            self._release_dxcam()
-                            backend = "mss"
-                            self._state.backend = "mss"
+                            if self._gen == gen:
+                                self._dxcam_camera = None
+                                self._state.backend = "mss"
                         sct = _open_mss()
                     time.sleep(0.05)
                     continue
@@ -437,6 +455,8 @@ class ScreenStreamManager:
                     fps_frames += 1
                     now = time.monotonic()
                     with self._lock:
+                        if self._gen != gen:
+                            break
                         self._latest_bgra = frame_bytes
                         self._latest_w = w
                         self._latest_h = h
@@ -454,16 +474,18 @@ class ScreenStreamManager:
 
                 sleep_for = interval - (time.monotonic() - loop_start)
                 if sleep_for > 0.001:
-                    self._stop_event.wait(sleep_for)
+                    stop_event.wait(sleep_for)
         finally:
             if sct is not None:
                 try:
                     sct.close()
                 except Exception:
                     pass
+            self._release_camera_obj(cam)
             with self._lock:
-                self._release_dxcam()
-                self._state.running = False
+                if self._gen == gen:
+                    self._dxcam_camera = None
+                    self._state.running = False
             with self._frame_cond:
                 self._frame_cond.notify_all()
 

@@ -115,6 +115,16 @@ def test_screen_tools_start_snapshot_frame_stop(screen_server: str) -> None:
                 assert r_frame.headers["content-type"] == "image/jpeg"
                 assert r_frame.content[:2] == b"\xff\xd8"  # Valid JPEG header
 
+                # Rapid switch between monitor 0 -> -1 -> 0 must never deadlock or 409
+                for mon in (0, -1, 0):
+                    sw = await session.call_tool(
+                        "screen_stream_start", {"monitor": mon, "fps": 30, "quality": 60, "max_width": 640}
+                    )
+                    assert not sw.is_error
+                    r_sw = httpx.get(f"{screen_server}/s/{TEST_TOKEN}/frame.jpg", timeout=5.0)
+                    assert r_sw.status_code == 200
+                    assert r_sw.content[:2] == b"\xff\xd8"
+
                 # Stop stream and verify 0 overhead state
                 stop_res = await session.call_tool("screen_stream_stop", {})
                 assert not stop_res.is_error
