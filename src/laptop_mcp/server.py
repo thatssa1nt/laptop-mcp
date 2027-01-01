@@ -18,7 +18,7 @@ from starlette.responses import HTMLResponse, JSONResponse, Response, StreamingR
 from starlette.routing import Route
 from starlette.types import ASGIApp
 
-from laptop_mcp import fs_tools, sys_tools
+from laptop_mcp import fs_tools, input_tools, sys_tools, web_app
 from laptop_mcp.auth import TokenAuthMiddleware
 from laptop_mcp.config import (
     ServerConfig,
@@ -273,6 +273,44 @@ def create_mcp_server() -> MCPServer:
         info.update(_stream_urls())
         return info
 
+    # --- Native mouse, keyboard (Unicode/Cyrillic), hotkey, and clipboard tools ---
+
+    @mcp.tool()
+    async def mouse_click(
+        x_norm: float,
+        y_norm: float,
+        button: Literal["left", "right", "middle"] = "left",
+        action: Literal["click", "dblclick", "move"] = "click",
+    ) -> dict[str, Any]:
+        """Click or move the mouse at normalized screen coordinates (0.0..1.0)."""
+        return await asyncio.to_thread(
+            input_tools.mouse_action,
+            action=action,
+            x_norm=x_norm,
+            y_norm=y_norm,
+            button=button,
+        )
+
+    @mcp.tool()
+    async def type_text(text: str) -> dict[str, Any]:
+        """Type Unicode text (Latin, Cyrillic, symbols) into the focused window on the laptop."""
+        return await asyncio.to_thread(input_tools.type_text, text)
+
+    @mcp.tool()
+    async def send_hotkey(keys: list[str]) -> dict[str, Any]:
+        """Press a hotkey chord on the laptop (e.g. ['win', 'r'] or ['ctrl', 'shift', 'esc'])."""
+        return await asyncio.to_thread(input_tools.send_hotkey, keys)
+
+    @mcp.tool()
+    async def clipboard_get() -> dict[str, Any]:
+        """Read text currently stored in the laptop's Windows clipboard."""
+        return await asyncio.to_thread(input_tools.clipboard_get)
+
+    @mcp.tool()
+    async def clipboard_set(text: str) -> dict[str, Any]:
+        """Set text into the laptop's Windows clipboard."""
+        return await asyncio.to_thread(input_tools.clipboard_set, text)
+
     return mcp
 
 
@@ -331,6 +369,7 @@ def build_http_app(cfg: ServerConfig, mcp: MCPServer | None = None) -> ASGIApp:
             Route("/stream_status.json", _stream_status_endpoint, methods=["GET"]),
             Route("/frame.jpg", _frame_endpoint, methods=["GET"]),
             Route("/stream.mjpeg", _mjpeg_endpoint, methods=["GET"]),
+            *web_app.get_routes(),
         ]
     )
 
@@ -351,6 +390,7 @@ def _print_banner(cfg: ServerConfig) -> None:
 
     prefix = f"/s/{cfg.token}" if (cfg.token and not cfg.no_auth) else ""
     primary_url = f"http://{primary_ip}:{cfg.port}{prefix}/mcp"
+    app_url = f"http://{primary_ip}:{cfg.port}{prefix}/app"
     viewer_url = f"http://{primary_ip}:{cfg.port}{prefix}/viewer"
     local_url = f"http://127.0.0.1:{cfg.port}{prefix}/mcp"
 
@@ -362,12 +402,13 @@ def _print_banner(cfg: ServerConfig) -> None:
     lines = [
         "",
         "=" * 68,
-        "  laptop-mcp (Streamable HTTP + On-Demand 120 FPS Screen) is starting",
+        "  laptop-mcp (Remote Admin App + MCP + 120 FPS Screen) is starting",
         "=" * 68,
         f"  Bind address : {cfg.host}:{cfg.port}",
         f"  Admin rights : {'YES (full cleanup ready)' if admin_flag else 'NO (restart as Admin for services/DISM/restore point)'}",
-        f"  Local URL    : {local_url}",
-        f"  LAN URL      : {primary_url}",
+        f"  Remote App   : {app_url}",
+        f"  LAN MCP URL  : {primary_url}",
+        f"  Local MCP    : {local_url}",
         f"  Screen View  : {viewer_url}  (OFF until screen_stream_start)",
     ]
     if len(lan_ips) > 1:

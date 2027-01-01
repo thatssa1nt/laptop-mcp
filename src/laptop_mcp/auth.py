@@ -1,4 +1,4 @@
-"""ASGI token authentication & dynamic LAN Host-header guard for Streamable HTTP."""
+"""ASGI token authentication & dynamic LAN Host-header guard for HTTP and WebSockets."""
 
 from __future__ import annotations
 
@@ -10,14 +10,21 @@ import socket
 from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-_ALLOWED_SUBPATHS: frozenset[str] = frozenset(
+_EXACT_PATHS: frozenset[str] = frozenset(
     {
         "/mcp",
+        "/app",
         "/viewer",
         "/stream.mjpeg",
         "/frame.jpg",
         "/stream_status.json",
+        "/ws/input",
     }
+)
+
+_PREFIX_PATHS: tuple[str, ...] = (
+    "/api/",
+    "/static/",
 )
 
 
@@ -52,7 +59,7 @@ def is_allowed_host_header(host_header: str | None, extra_hosts: frozenset[str])
     if host in local_names:
         return True
 
-    # Allow private/loopback/link-local/VPN IP literals (e.g., 192.168.x.x, 10.x.x.x, 172.16-31.x.x, 26.x.x.x Radmin)
+    # Allow private/loopback/link-local/VPN IP literals (192.168.x.x, 10.x.x.x, 172.16-31.x.x, 26.x.x.x Radmin)
     try:
         ip = ipaddress.ip_address(host)
         if ip.is_loopback or ip.is_private or ip.is_link_local:
@@ -65,13 +72,7 @@ def is_allowed_host_header(host_header: str | None, extra_hosts: frozenset[str])
 
 
 class TokenAuthMiddleware:
-    """Enforce Host validation and bearer/secret-path token auth while keeping `/health` accessible.
-
-    Accepted forms when `token` is non-empty:
-      1. Secret path prefix: `/s/<TOKEN>/mcp` (and `/viewer`, `/stream.mjpeg`, `/frame.jpg`, `/stream_status.json`)
-      2. Header auth: `Authorization: Bearer <TOKEN>`
-      3. `GET /health` returns minimal `{"status": "ok"}` without exposing host metadata.
-    """
+    """Enforce Host validation and bearer/secret-path token auth for HTTP and WebSockets."""
 
     def __init__(
         self,
@@ -85,14 +86,20 @@ class TokenAuthMiddleware:
         self.app = app
         self.token = token
         self.mcp_path = mcp_path.rstrip("/") or "/mcp"
-        self.allowed_paths = _ALLOWED_SUBPATHS | {self.mcp_path}
+        self.exact_paths = _EXACT_PATHS | {self.mcp_path}
         self.validate_host = validate_host
         self.extra_allowed_hosts = frozenset(
             _extract_host_without_port(h) for h in (extra_allowed_hosts or []) if h.strip()
         )
 
+    def _is_path_allowed(self, rewritten: str) -> bool:
+        if rewritten in self.exact_paths:
+            return True
+        return any(rewritten.startswith(prefix) for prefix in _PREFIX_PATHS)
+
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http":
+        scope_type = scope["type"]
+        if scope_type not in ("http", "websocket"):
             await self.app(scope, receive, send)
             return
 
@@ -100,7 +107,7 @@ class TokenAuthMiddleware:
         method: str = scope.get("method", "GET").upper()
         headers = Headers(scope=scope)
 
-        if path == "/health" and method == "GET":
+        if scope_type == "http" and path == "/health" and method == "GET":
             await self._send_json(send, 200, {"status": "ok"})
             return
 
@@ -109,7 +116,10 @@ class TokenAuthMiddleware:
             if len(host_vals) != 1 or not is_allowed_host_header(
                 host_vals[0], self.extra_allowed_hosts
             ):
-                await self._send_json(send, 421, {"error": "Invalid Host header"})
+                if scope_type == "websocket":
+                    await send({"type": "websocket.close", "code": 1008})
+                else:
+                    await self._send_json(send, 421, {"error": "Invalid Host header"})
                 return
 
         if not self.token:
@@ -121,8 +131,8 @@ class TokenAuthMiddleware:
             rest = path[3:]
             candidate, sep, remainder = rest.partition("/")
             if sep and hmac.compare_digest(candidate, self.token):
-                rewritten = "/" + remainder.rstrip("/")
-                if rewritten in self.allowed_paths:
+                rewritten = "/" + remainder.rstrip("/") if remainder.rstrip("/") else "/app"
+                if self._is_path_allowed(rewritten):
                     new_scope = dict(scope)
                     new_scope["path"] = rewritten
                     new_scope["raw_path"] = rewritten.encode("utf-8")
@@ -137,10 +147,14 @@ class TokenAuthMiddleware:
                 await self.app(scope, receive, send)
                 return
 
+        if scope_type == "websocket":
+            await send({"type": "websocket.close", "code": 4401})
+            return
+
         await self._send_json(
             send,
             401,
-            {"error": "Unauthorized", "hint": "Use /s/<token>/mcp or Authorization: Bearer <token>"},
+            {"error": "Unauthorized", "hint": "Use /s/<token>/app, /s/<token>/mcp, or Authorization: Bearer <token>"},
         )
 
     @staticmethod
